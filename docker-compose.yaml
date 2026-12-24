@@ -1,0 +1,41 @@
+services:
+  library-db:
+    image: library-mysql:1.0
+    container_name: library-db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: library
+    ports:
+      - "3306:3306"          # lets server.py on Windows connect via localhost:3306
+    volumes:
+      # Persist database data
+      - library-data:/var/lib/mysql
+
+      # Auto-run SQL init script
+      - ./data:/docker-entrypoint-initdb.d
+      
+      
+
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  adminer:
+    image: adminer
+    container_name: library-adminer
+    restart: unless-stopped
+    environment:
+      ADMINER_DEFAULT_SERVER: library-db
+    ports:
+      - "18090:8080"          # http://localhost:18090
+    depends_on:
+      library-db:
+        condition: service_healthy
+
+volumes:
+  library-data:
+    external: true

@@ -1,0 +1,149 @@
+-- =====================================================================
+-- library  |  06_analytics_queries.sql
+-- Ready-to-run reports. Safe to run any time (read-only).
+-- =====================================================================
+USE library;
+
+-- ---------------------------------------------------------------------
+-- A. BOOK PERFORMANCE  (rolling 12 months; rules documented in 04_views_analytics.sql)
+-- ---------------------------------------------------------------------
+-- A0. How many titles fall in each tier
+SELECT performance_tier, COUNT(*) AS titles
+  FROM v_book_performance_12m
+ GROUP BY performance_tier
+ ORDER BY FIELD(performance_tier, 'TOP', 'AVERAGE', 'UNDER', 'LOW');
+
+-- A1. Top performing books  -> candidates for extra copies
+SELECT title, active_copies, total_issues, distinct_borrowers, avg_days_held, issues_per_copy
+  FROM v_top_performing_books;
+
+-- A2. Under performing books -> borrowed, but rarely relative to copies held
+SELECT title, active_copies, total_issues, distinct_borrowers, issues_per_copy, last_issued_ever
+  FROM v_under_performing_books;
+
+-- A3. Low performing books  -> never borrowed in 12 months (review / promote / withdraw)
+SELECT title, active_copies, last_issued_ever
+  FROM v_low_performing_books;
+
+-- A4. Any other window and one tier only: last 6 months, TOP tier
+CALL sp_book_performance(DATE_SUB(CURDATE(), INTERVAL 6 MONTH), CURDATE(), 'TOP');
+
+-- A5. Performance by subject category
+SELECT cat.name AS category,
+       COUNT(*)                          AS titles,
+       SUM(p.total_issues)               AS issues,
+       ROUND(AVG(p.issues_per_copy), 2)  AS avg_issues_per_copy,
+       SUM(p.performance_tier = 'LOW')   AS low_titles
+  FROM v_book_performance_12m p
+  JOIN books b        ON b.book_id = p.book_id
+  JOIN categories cat ON cat.category_id = b.category_id
+ GROUP BY cat.name
+ ORDER BY issues DESC;
+
+-- ---------------------------------------------------------------------
+-- B. MONTHLY SUMMARY OF FINE COLLECTION
+-- ---------------------------------------------------------------------
+SELECT month, assessed_amount, collected_amount, collected_overdue, collected_damage,
+       collected_lost_book, waived_amount, collected_vs_assessed_pct, closing_outstanding
+  FROM v_monthly_fine_collection
+ ORDER BY month DESC;
+
+-- B2. Same collection, split by payment method
+SELECT * FROM v_monthly_fine_collection_by_method ORDER BY month DESC;
+
+-- B3. One month in detail (change the month)
+SELECT p.receipt_no, p.paid_on, u.full_name, s.roll_no, f.fine_type, p.method, p.amount
+  FROM fine_payments p
+  JOIN fines f    ON f.fine_id = p.fine_id
+  JOIN users u    ON u.user_id = f.student_id
+  JOIN students s ON s.user_id = f.student_id
+ WHERE DATE_FORMAT(p.paid_on, '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m')
+ ORDER BY p.paid_on;
+
+-- ---------------------------------------------------------------------
+-- C. MONTHLY SUMMARY OF THE BOOK LEDGER (stock + circulation)
+-- ---------------------------------------------------------------------
+SELECT month, opening_stock, acquired, recovered, lost, withdrawn, closing_stock,
+       issued, returned, damaged, repaired, acquisition_value, write_off_value
+  FROM v_monthly_book_ledger
+ ORDER BY month DESC
+ LIMIT 12;
+
+-- ---------------------------------------------------------------------
+-- D. CONSOLIDATED LIBRARY ACCOUNT
+-- ---------------------------------------------------------------------
+SELECT * FROM v_library_account_summary;
+SELECT * FROM v_monthly_library_account ORDER BY month DESC LIMIT 12;
+SELECT * FROM v_library_account_statement ORDER BY entry_id DESC LIMIT 20;
+
+-- ---------------------------------------------------------------------
+-- E. DAY-TO-DAY OPERATIONS
+-- ---------------------------------------------------------------------
+-- E1. Overdue books right now (with the fine if returned today)
+SELECT * FROM v_overdue_loans;
+
+-- E2. Students with dues, biggest first
+SELECT student_id, roll_no, full_name, department, outstanding_balance, open_loans, borrowing_blocked_by_dues
+  FROM v_student_dues
+ WHERE outstanding_balance > 0
+ ORDER BY outstanding_balance DESC;
+
+-- E3. Is a title available? (search by words in the title)
+SELECT a.book_id, a.title, a.authors, a.total_copies, a.available_copies
+  FROM books b
+  JOIN v_book_availability a ON a.book_id = b.book_id
+ WHERE MATCH(b.title, b.subtitle) AGAINST ('algorithms clean' IN NATURAL LANGUAGE MODE);
+
+-- E4. Student statement: summary + ledger (student 9)
+CALL sp_student_account_statement('S006', NULL, NULL);
+
+-- E5. Who currently has a given book?
+SELECT bc.accession_no, u.full_name, s.roll_no, bl.issued_on, bl.due_date
+  FROM book_loans bl
+  JOIN book_copies bc ON bc.copy_id = bl.copy_id
+  JOIN users u        ON u.user_id  = bl.student_id
+  JOIN students s     ON s.user_id  = bl.student_id
+ WHERE bl.status = 'ISSUED' AND bc.book_id = 'B010';
+
+-- E6. Reading history of a student
+SELECT b.title, bl.issued_on, bl.due_date, bl.returned_on, bl.status
+  FROM book_loans bl
+  JOIN book_copies bc ON bc.copy_id = bl.copy_id
+  JOIN books b        ON b.book_id  = bc.book_id
+ WHERE bl.student_id = 'S001'
+ ORDER BY bl.issued_on DESC;
+
+-- E7. Librarian activity this month (issues, returns, payments received)
+SELECT u.full_name,
+       (SELECT COUNT(*) FROM book_loans x WHERE x.issued_by = l.user_id
+           AND DATE_FORMAT(x.issued_on, '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m'))      AS books_issued,
+       (SELECT COUNT(*) FROM book_loans x WHERE x.received_by = l.user_id
+           AND DATE_FORMAT(x.returned_on, '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m'))    AS books_received,
+       (SELECT COALESCE(SUM(p.amount), 0) FROM fine_payments p WHERE p.received_by = l.user_id
+           AND DATE_FORMAT(p.paid_on, '%Y-%m') = DATE_FORMAT(CURDATE(), '%Y-%m'))        AS fines_collected
+  FROM librarians l JOIN users u ON u.user_id = l.user_id;
+
+-- ---------------------------------------------------------------------
+-- F. INTEGRITY CHECKS (every query should return 0 rows / bad = 0)
+-- ---------------------------------------------------------------------
+-- F1. Student accounts agree with the fines table
+SELECT a.student_id
+  FROM user_accounts a
+  LEFT JOIN (SELECT student_id, SUM(amount) t, SUM(paid_amount) p, SUM(waived_amount) w
+               FROM fines GROUP BY student_id) f ON f.student_id = a.student_id
+ WHERE a.total_fined <> COALESCE(f.t, 0) OR a.total_paid <> COALESCE(f.p, 0) OR a.total_waived <> COALESCE(f.w, 0);
+
+-- F2. Library balance = opening + credits - debits
+SELECT la.current_balance,
+       la.opening_balance + (SELECT COALESCE(SUM(IF(direction = 'CREDIT', amount, -amount)), 0) FROM library_ledger) AS recomputed
+  FROM library_account la
+ HAVING current_balance <> recomputed;
+
+-- F3. Copy status agrees with open loans
+SELECT bc.copy_id FROM book_copies bc
+  LEFT JOIN book_loans bl ON bl.copy_id = bc.copy_id AND bl.status = 'ISSUED'
+ WHERE (bc.status = 'ISSUED') <> (bl.loan_id IS NOT NULL);
+
+-- F4. Book-ledger closing stock = copies that are neither lost nor withdrawn
+SELECT v.closing_stock, (SELECT COUNT(*) FROM book_copies WHERE status NOT IN ('LOST', 'WITHDRAWN')) AS live_stock
+  FROM v_monthly_book_ledger v ORDER BY v.month_start DESC LIMIT 1;
